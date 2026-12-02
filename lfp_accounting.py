@@ -237,11 +237,7 @@ def _previous_month_range(today: date) -> tuple[str, str]:
 
 
 def _why_unsendable(job: dict) -> str:
-    if not (job.get("username") or "").strip():
-        return "job has no username"
-    if job.get("InkUse_PK") is None:
-        return "job has no ink usage data"
-    return ""
+    return senders.unsendable_reason(job)
 
 
 def cmd_send(args):
@@ -274,8 +270,10 @@ def cmd_send(args):
         sys.exit(1)
 
     mark_sent([job["job_id"]])
-    print("Sent job '%s' (%s ml) for %s — HTTP %s" % (
-        (job.get("job_name") or "")[:40], senders.job_quantity_ml(job),
+    qty = senders.job_quantity_ml(job)
+    print("Sent job '%s' (%s) for %s — HTTP %s" % (
+        (job.get("job_name") or "")[:40],
+        "no ink data, quantity null" if qty is None else "%s ml" % qty,
         job.get("username"), result["status"]))
 
 
@@ -288,11 +286,19 @@ def cmd_send_batch(args):
 
     jobs = query_jobs(date_from=date_from, date_to=date_to,
                       unsent_only=not args.resend)
-    sendable = [j for j in jobs if senders.is_sendable(j)]
-    skipped = len(jobs) - len(sendable)
+    reasons = {}
+    sendable = []
+    for j in jobs:
+        why = senders.unsendable_reason(j)
+        if why:
+            reasons[why] = reasons.get(why, 0) + 1
+        else:
+            sendable.append(j)
     if not sendable:
         print("No sendable jobs in range%s." % (
-            "" if args.resend else " (all already sent, or none with user+ink)"))
+            "" if args.resend else " (all already sent, or none with a username)"))
+        for why, n in sorted(reasons.items()):
+            print("  skipped %d: %s" % (n, why))
         return
 
     # Send in chunks and mark each chunk sent as soon as the shop confirms it,
@@ -300,6 +306,7 @@ def cmd_send_batch(args):
     parts = list(senders.chunks(sendable))
     sent = 0
     total_ml = 0.0
+    no_ink = []
     for n, part in enumerate(parts, 1):
         try:
             result = senders.post_batch(part)
@@ -316,13 +323,20 @@ def cmd_send_batch(args):
             sys.exit(1)
         mark_sent([j["job_id"] for j in part])
         sent += len(part)
-        total_ml += sum(senders.job_quantity_ml(j) for j in part)
+        total_ml += sum(senders.job_quantity_ml(j) or 0 for j in part)
+        no_ink += [j for j in part if not senders.has_ink(j)]
         print("Chunk %d/%d: sent %d job(s) — HTTP %s" % (
             n, len(parts), len(part), result["status"]))
 
     print("Sent %d job(s), %s ml total." % (sent, round(total_ml, 2)))
-    if skipped:
-        print("Skipped %d job(s) (no user/ink data)." % skipped)
+    if no_ink:
+        print("%d of them had no ink data and were sent with quantity null; "
+              "estimate and fill these in on the shop:" % len(no_ink))
+        for j in no_ink:
+            print("  %s  %-20s %s" % ((j.get("start_time") or "")[:10],
+                                      j.get("username"), (j.get("job_name") or "")[:40]))
+    for why, n in sorted(reasons.items()):
+        print("Skipped %d job(s): %s" % (n, why))
 
 
 def main():

@@ -14,6 +14,7 @@ import os
 import json
 import time
 import hashlib
+from datetime import datetime, timedelta, timezone
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -67,8 +68,27 @@ def _token() -> str:
     return token
 
 
-def job_quantity_ml(job: dict) -> float:
-    """Total ink used for a job in millilitres (sum of channels / 100)."""
+# Printer-internal prints, never billed. The printer logs them under the
+# username "Printer" (Nozzle Check, Head Alignment, Network Status Sheet);
+# older Nozzle Checks have no username, so match the name as well.
+MAINTENANCE_USER = "Printer"
+MAINTENANCE_JOBS = {"Nozzle Check", "Head Alignment", "Network Status Sheet"}
+
+# A job's ink can still be filled in by a later pull for a while after it
+# prints; don't send it as "missing ink" until it is older than this.
+INK_GRACE = timedelta(hours=24)
+
+
+def has_ink(job: dict) -> bool:
+    return job.get("InkUse_PK") is not None
+
+
+def job_quantity_ml(job: dict) -> float | None:
+    """Total ink used for a job in millilitres (sum of channels / 100).
+    None when the job has no ink data (sent as JSON null so shop staff can
+    see the gap and enter an estimate)."""
+    if not has_ink(job):
+        return None
     ink_sum = sum(job.get("InkUse_%s" % ch) or 0 for ch in INK_CHANNELS)
     return round(ink_sum / 100, 2)
 
@@ -82,9 +102,38 @@ def job_area_sqcm(job: dict) -> int | None:
     return round(area) if area else None
 
 
-def is_sendable(job: dict) -> bool:
-    """A job needs a username and ink data to be worth billing."""
-    return bool((job.get("username") or "").strip()) and job.get("InkUse_PK") is not None
+def is_maintenance(job: dict) -> bool:
+    return ((job.get("username") or "").strip() == MAINTENANCE_USER
+            or (job.get("job_name") or "").strip() in MAINTENANCE_JOBS)
+
+
+def _ink_may_still_arrive(job: dict, now: datetime) -> bool:
+    try:
+        st = datetime.fromisoformat((job.get("start_time") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if st.tzinfo is None:
+        st = st.replace(tzinfo=timezone.utc)
+    return now - st < INK_GRACE
+
+
+def unsendable_reason(job: dict, now: datetime | None = None) -> str:
+    """Why a job must not be sent, or "" if it may be.
+
+    Jobs with a username are sent even without ink data (quantity null), so
+    the shop sees the gap; only printer maintenance prints are never sent.
+    """
+    if not (job.get("username") or "").strip():
+        return "job has no username"
+    if is_maintenance(job):
+        return "printer maintenance print (not billed)"
+    if not has_ink(job) and _ink_may_still_arrive(job, now or datetime.now(timezone.utc)):
+        return "no ink data yet (printed < 24 h ago; a later pull may fill it in)"
+    return ""
+
+
+def is_sendable(job: dict, now: datetime | None = None) -> bool:
+    return not unsendable_reason(job, now)
 
 
 def stable_job_id(job: dict) -> str:
