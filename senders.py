@@ -73,6 +73,15 @@ def job_quantity_ml(job: dict) -> float:
     return round(ink_sum / 100, 2)
 
 
+def job_area_sqcm(job: dict) -> int | None:
+    """Printed area in whole cm², from area_cm2 or (fallback) width x length.
+    None when the size is unknown (sent as JSON null)."""
+    area = job.get("area_cm2")
+    if not area and job.get("width_mm") and job.get("length_mm"):
+        area = job["width_mm"] * job["length_mm"] / 100
+    return round(area) if area else None
+
+
 def is_sendable(job: dict) -> bool:
     """A job needs a username and ink data to be worth billing."""
     return bool((job.get("username") or "").strip()) and job.get("InkUse_PK") is not None
@@ -91,6 +100,7 @@ def job_payload(job: dict, include_article: bool = True) -> dict:
         "username": job.get("username"),
         "quantity": job_quantity_ml(job),
         "unit": UNIT,
+        "sqcm": job_area_sqcm(job),
         "date": (job.get("start_time") or "")[:10],
         "filename": job.get("job_name"),
     }
